@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <chrono>
 #include <cmath>
 #include <vector>
@@ -39,7 +40,11 @@ struct EvalCfg {
     // pays, even though it costs some search depth.
     int k_path      = 10;   // weight on (opp_dist - my_dist)
     int k_wall      = 3;    // weight on (my_walls - opp_walls)  (wall economy)
-    int wall_min_gain = 2;  // candidate walls must net >= this many steps
+    int wall_min_gain = 1;  // candidate walls must net >= this many steps.
+                            // MUST stay 1 (not 2): the decisive endgame wall
+                            // that flips race parity often nets only +1 step
+                            // (the opponent reroutes around all but one tempo).
+                            // top_k still caps branching, so this is ~free.
     int top_k       = 12;   // max candidate walls considered per node
     int robust_w    = 5;    // weight on path-robustness (anti-funnel); 0 = off
 };
@@ -351,17 +356,48 @@ static int evaluate(State& s, int player) {
     int my_d = dist(s, player);
     int op_d = dist(s, opp);
 
+    // Head-on jump tempo. When both pawns share a column with clear, straight,
+    // unobstructed runs to their (opposite) goals AND are still approaching each
+    // other, they will meet. The pawn whose turn it is at the moment they become
+    // adjacent gets to JUMP the other — covering two cells in one move, i.e.
+    // saving itself a full move (one tempo). That single tempo decides an
+    // otherwise-even race, so it must be in the eval; pure shortest-distance is
+    // blind to it and races straight into a lost jump. jump = +1 if `player`
+    // will own the jump, -1 if the opponent will, 0 if no clean collision looms.
+    int jump = 0;
+    if (s.pawn_c[player] == s.pawn_c[opp]
+        && my_d == abs(s.goal_row[player] - s.pawn_r[player])
+        && op_d == abs(s.goal_row[opp]    - s.pawn_r[opp])
+        && (s.pawn_r[opp] - s.pawn_r[player]) *
+           (s.goal_row[player] - s.pawn_r[player]) > 0) {   // opp is ahead, will be met
+        int gap = abs(s.pawn_r[player] - s.pawn_r[opp]);
+        // Each ply shrinks the gap by 1; it hits 1 (adjacency) after gap-1 plies.
+        // The mover then is the side-to-move iff (gap-1) is even.
+        bool player_at_collision =
+            ((gap - 1) % 2 == 0) ? (player == s.turn) : (player != s.turn);
+        jump = player_at_collision ? 1 : -1;
+    }
+
     // Exact endgame: with no walls left for EITHER side the game is a pure,
-    // deterministic race. The side to move reaches goal first iff its distance
-    // is <= the opponent's. Solving this exactly (instead of with the heuristic)
-    // means the engine never misplays a won/lost race — a common blunder source.
+    // deterministic race. Effective move-count = shortest distance minus the
+    // move saved by whoever wins the head-on jump. The side to move reaches goal
+    // first iff its effective distance is <= the opponent's. Solving this exactly
+    // (jump included) means the engine never misplays a won/lost race.
     if (s.walls_left[0] == 0 && s.walls_left[1] == 0) {
-        if (player == s.turn)   return (my_d <= op_d) ? (WIN - my_d) : (-WIN + op_d);
-        else                    return (op_d <= my_d) ? (-WIN + op_d) : (WIN - my_d);
+        int em = my_d - (jump > 0 ? 1 : 0);
+        int eo = op_d - (jump < 0 ? 1 : 0);
+        if (player == s.turn)   return (em <= eo) ? (WIN - my_d) : (-WIN + op_d);
+        else                    return (eo <= em) ? (-WIN + op_d) : (WIN - my_d);
     }
 
     int score = (op_d - my_d) * g_cfg.k_path
               + (s.walls_left[player] - s.walls_left[opp]) * g_cfg.k_wall;
+    // NOTE: a heuristic head-on-jump tempo term was tried here and dropped — it
+    // was ~neutral on strength and caused shuffle/non-terminating games. The
+    // real race fix is candidate_walls considering gain>=1 walls (so the
+    // parity-flip block, which nets only +1 step, is actually generated); the
+    // resulting distance advantage already makes the engine play it. The jump
+    // only needs exact handling at the walls-exhausted leaf (the solver above).
     // Robustness: penalise my own funnel-vulnerability, reward the opponent's.
     // Only the side with walls in hand can actually exploit a chokepoint.
     if (g_cfg.robust_w) {
@@ -543,6 +579,76 @@ static uint32_t search_root(State& s, int depth) {
     return best_mv;
 }
 
+// ═══════════════════════════ Policy/Value net ══════════════════════════════
+// NNUE-style dense MLP, trained by train_net.py, feeds the MCTS below (priors +
+// leaf value). Layout MUST match net_features.py / train_net.py exactly:
+//   in(326) -> ReLU Linear(256) -> ReLU Linear(256) -> {policy(209), value(1)}
+// Input + action indexing are CANONICAL (from side-to-move's POV, rows mirrored
+// for player 1) so one weight set serves both players.
+static const int NN_IN = 326, NN_H = 256, NN_POL = 209;
+static float W1[NN_H][NN_IN], b1n[NN_H];
+static float W2[NN_H][NN_H],  b2n[NN_H];
+static float Wp[NN_POL][NN_H], bpn[NN_POL];
+static float Wv[NN_H], bvn;
+static bool g_net_loaded = false;
+
+// canonical feature encode — mirrors net_features.encode()
+static void nn_encode(const State& s, float* x) {
+    for (int i = 0; i < NN_IN; i++) x[i] = 0.0f;
+    int stm = s.turn, opp = 1 - stm;
+    int pr = s.pawn_r[stm], pc = s.pawn_c[stm];
+    int orr = s.pawn_r[opp], oc = s.pawn_c[opp];
+    if (stm == 1) { pr = 8 - pr; orr = 8 - orr; }
+    x[pr * 9 + pc] = 1.0f;
+    x[81 + orr * 9 + oc] = 1.0f;
+    for (int r = 0; r < 8; r++)
+        for (int c = 0; c < 8; c++) {
+            int rr = (stm == 0) ? r : 7 - r;
+            if (s.hwall[r][c]) x[162 + rr * 9 + c] = 1.0f;
+            if (s.vwall[r][c]) x[243 + rr * 9 + c] = 1.0f;
+        }
+    x[324] = s.walls_left[stm] / 10.0f;
+    x[325] = s.walls_left[opp] / 10.0f;
+}
+
+// canonical policy index of a move — mirrors net_features.move_to_index()
+static int nn_move_index(const Move& m, int turn) {
+    if (m.type == 0) {                       // pawn move to (r,c)
+        int r = m.r, c = m.c;
+        if (turn == 1) r = 8 - r;
+        return r * 9 + c;
+    }
+    int r = m.r, c = m.c;                     // wall
+    if (turn == 1) r = 7 - r;
+    int o = (m.orient == 0) ? 0 : 1;
+    return 81 + o * 64 + r * 8 + c;
+}
+
+// forward pass: policy logits (NN_POL) + tanh value, from side-to-move's POV
+static void nn_forward(const State& s, float* pol_out, float* val_out) {
+    float x[NN_IN]; nn_encode(s, x);
+    float h1[NN_H], h2[NN_H];
+    for (int j = 0; j < NN_H; j++) {
+        float a = b1n[j]; const float* w = W1[j];
+        for (int k = 0; k < NN_IN; k++) a += w[k] * x[k];
+        h1[j] = a > 0 ? a : 0;
+    }
+    for (int j = 0; j < NN_H; j++) {
+        float a = b2n[j]; const float* w = W2[j];
+        for (int k = 0; k < NN_H; k++) a += w[k] * h1[k];
+        h2[j] = a > 0 ? a : 0;
+    }
+    if (pol_out)
+        for (int j = 0; j < NN_POL; j++) {
+            float a = bpn[j]; const float* w = Wp[j];
+            for (int k = 0; k < NN_H; k++) a += w[k] * h2[k];
+            pol_out[j] = a;
+        }
+    float v = bvn;
+    for (int k = 0; k < NN_H; k++) v += Wv[k] * h2[k];
+    *val_out = tanhf(v);
+}
+
 // ═══════════════════════════ MCTS (PUCT) ═══════════════════════════════════
 // AlphaZero-shaped search, but the policy prior and leaf value come from our
 // hand-crafted heuristics instead of a neural net. Unlike fixed-depth minimax,
@@ -576,6 +682,7 @@ static vector<MctsNode> pool;
 
 static double heuristic_value(State& st) {
     if (st.winner != -1) return -1.0;            // mover already lost (turn flipped)
+    if (g_net_loaded) { float v; nn_forward(st, nullptr, &v); return v; }
     return tanh((double)evaluate(st, st.turn) / VALUE_SCALE);
 }
 
@@ -586,10 +693,26 @@ static void mcts_init_node(int idx) {
     ordered_moves(pool[idx].st, mv);
     int m = (int)mv.size();
     vector<double> pr(m);
-    double sum = 0;
-    for (int i = 0; i < m; i++) { pr[i] = pow(PRIOR_DECAY, i); sum += pr[i]; }
-    if (sum <= 0) sum = 1;
-    for (int i = 0; i < m; i++) pr[i] /= sum;
+    if (g_net_loaded) {
+        // priors = softmax of net policy logits over the legal moves
+        float pol[NN_POL], v;
+        nn_forward(pool[idx].st, pol, &v);
+        int turn = pool[idx].st.turn;
+        double mx = -1e30;
+        for (int i = 0; i < m; i++) {
+            double l = pol[nn_move_index(mv[i], turn)];
+            pr[i] = l; if (l > mx) mx = l;
+        }
+        double sum = 0;
+        for (int i = 0; i < m; i++) { pr[i] = exp(pr[i] - mx); sum += pr[i]; }
+        if (sum <= 0) sum = 1;
+        for (int i = 0; i < m; i++) pr[i] /= sum;
+    } else {
+        double sum = 0;
+        for (int i = 0; i < m; i++) { pr[i] = pow(PRIOR_DECAY, i); sum += pr[i]; }
+        if (sum <= 0) sum = 1;
+        for (int i = 0; i < m; i++) pr[i] /= sum;
+    }
     pool[idx].untried   = std::move(mv);
     pool[idx].untried_p = std::move(pr);
 }
@@ -675,10 +798,32 @@ static uint32_t mcts_search(State& s, int max_time_ms, int max_sims) {
 // ───────────────────────── C API ─────────────────────────
 extern "C" {
 
+// Load policy/value net weights (raw float32, order per train_net.py). Returns
+// 1 on success. Pass null/empty to disable the net (revert to heuristic MCTS).
+int load_net(const char* path) {
+    g_net_loaded = false;
+    if (!path || !path[0]) return 0;
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    bool ok = true;
+    ok &= fread(W1,   sizeof(float), NN_H * NN_IN,  f) == (size_t)(NN_H * NN_IN);
+    ok &= fread(b1n,  sizeof(float), NN_H,          f) == (size_t)NN_H;
+    ok &= fread(W2,   sizeof(float), NN_H * NN_H,   f) == (size_t)(NN_H * NN_H);
+    ok &= fread(b2n,  sizeof(float), NN_H,          f) == (size_t)NN_H;
+    ok &= fread(Wp,   sizeof(float), NN_POL * NN_H, f) == (size_t)(NN_POL * NN_H);
+    ok &= fread(bpn,  sizeof(float), NN_POL,        f) == (size_t)NN_POL;
+    ok &= fread(Wv,   sizeof(float), NN_H,          f) == (size_t)NN_H;
+    ok &= fread(&bvn, sizeof(float), 1,             f) == (size_t)1;
+    fclose(f);
+    g_net_loaded = ok;
+    return ok ? 1 : 0;
+}
+
 void init_engine() {
     init_zobrist_tables();
     TT.assign(TT_SIZE, TTEntry{0, 0, 0, 0, 0});
     g_cfg = EvalCfg{};   // defaults
+    load_net("net_weights.bin");   // best-effort: net-backed MCTS if present
 }
 
 // Tune the evaluation without recompiling. Pass -1 to leave a field unchanged.
@@ -775,6 +920,36 @@ uint32_t get_best_move_mcts(
 {
     State s = decode_state(turn, p0r, p0c, p1r, p1c, w0, w1, hwalls, vwalls);
     return mcts_search(s, max_time_ms, max_sims);
+}
+
+// Run MCTS and export the root children as (encoded move, visit count) pairs —
+// the AlphaZero policy target π. Returns the number of children written (<=cap).
+// *out_value receives the root value estimate from the side-to-move's POV.
+// pool is left populated by mcts_search, so we just read pool[0] afterwards.
+int get_mcts_visits(
+    int turn, int p0r, int p0c, int p1r, int p1c, int w0, int w1,
+    const int* hwalls, const int* vwalls, int max_time_ms, int max_sims,
+    uint32_t* out_moves, int* out_visits, int cap, double* out_value)
+{
+    State s = decode_state(turn, p0r, p0c, p1r, p1c, w0, w1, hwalls, vwalls);
+    mcts_search(s, max_time_ms, max_sims);     // populates global `pool`
+    int n = 0;
+    for (int ci : pool[0].children) {
+        if (n >= cap) break;
+        out_moves[n]  = encode_move(pool[ci].move);
+        out_visits[n] = pool[ci].N;
+        n++;
+    }
+    if (out_value) *out_value = (pool[0].N > 0) ? (pool[0].W / pool[0].N) : 0.0;
+    return n;
+}
+
+// Raw net forward pass for a position — for parity-testing C++ inference against
+// the PyTorch model. pol_out must hold NN_POL (209) floats.
+void nn_eval(int turn, int p0r, int p0c, int p1r, int p1c, int w0, int w1,
+             const int* hwalls, const int* vwalls, float* pol_out, float* val_out) {
+    State s = decode_state(turn, p0r, p0c, p1r, p1c, w0, w1, hwalls, vwalls);
+    float v; nn_forward(s, pol_out, &v); *val_out = v;
 }
 
 // Tune MCTS constants without recompiling (pass <0 to leave unchanged).
