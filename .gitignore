@@ -1,0 +1,6 @@
+# build artifact — produced by `make` from engine_core.cpp
+libengine.so
+*.so
+
+__pycache__/
+.pytest_cache/

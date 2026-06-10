@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wallz — Analysis Board</title>
+<style>
+:root{
+  --bg:#07070f;--panel:#0d0d1c;--border:#1c1e38;
+  --cell:#131326;--cell-h:#1b1b36;
+  --p0:#f43f5e;--p1:#22d3ee;
+  --goal0:rgba(244,63,94,.22);--goal1:rgba(34,211,238,.22);
+  --lm:rgba(74,222,128,.22);--lm-h:rgba(74,222,128,.52);
+  --text:#e2e8f0;--muted:#4a5568;
+  --green:#22c55e;--red:#f43f5e;--yellow:#eab308;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  background:var(--bg);color:var(--text);
+  font-family:'Segoe UI',system-ui,sans-serif;
+  min-height:100vh;display:flex;flex-direction:column;
+  align-items:center;padding:20px 12px
+}
+h1{font-size:2.1rem;font-weight:800;letter-spacing:.04em;margin-bottom:2px;
+  background:linear-gradient(135deg,var(--p0),var(--p1));
+  -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
+.sub{color:var(--muted);font-size:.8rem;margin-bottom:20px}
+.layout{display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap;justify-content:center}
+
+/* ── board ── */
+#board{
+  position:relative;background:var(--panel);
+  border-radius:10px;border:1px solid var(--border);
+  touch-action:none;user-select:none;flex-shrink:0;
+  box-shadow:0 0 40px rgba(34,211,238,.06),0 0 40px rgba(244,63,94,.06)
+}
+#wall-canvas{position:absolute;top:0;left:0;pointer-events:none;border-radius:10px;z-index:5}
+
+.cell{
+  position:absolute;background:var(--cell);border-radius:6px;
+  z-index:1;cursor:pointer;transition:background .08s;
+  touch-action:manipulation
+}
+.cell:hover{background:var(--cell-h)}
+.cell.goal-0{background:var(--goal0)}
+.cell.goal-1{background:var(--goal1)}
+/* legal move dot */
+.cell.lm{background:var(--lm)}
+.cell.lm::after{
+  content:'';position:absolute;width:36%;height:36%;
+  top:32%;left:32%;border-radius:50%;
+  background:rgba(74,222,128,.88);pointer-events:none;z-index:2
+}
+.cell.lm:hover,.cell.lm.dh{background:var(--lm-h)!important}
+
+/* suggestion — gold pulse */
+@keyframes sug-pulse{
+  0%  {box-shadow:0 0 0 0 rgba(234,179,8,0);  outline-color:#eab308}
+  40% {box-shadow:0 0 18px 7px rgba(234,179,8,.7);outline-color:#fde047}
+  100%{box-shadow:0 0 0 0 rgba(234,179,8,0);  outline-color:#eab308}
+}
+.cell.sug{
+  outline:2px solid #eab308;outline-offset:-2px;z-index:3;
+  animation:sug-pulse 1.1s ease-in-out infinite
+}
+/* last move highlight */
+.cell.last-0{background:rgba(244,63,94,.25)!important}
+.cell.last-1{background:rgba(34,211,238,.25)!important}
+
+/* pawns */
+.pawn{
+  position:absolute;border-radius:50%;border:3px solid rgba(255,255,255,.2);
+  pointer-events:none;z-index:10;transition:opacity .15s
+}
+.pawn.p0{background:var(--p0);box-shadow:0 0 14px var(--p0)}
+.pawn.p1{background:var(--p1);box-shadow:0 0 14px var(--p1)}
+.pawn.cur{border-color:rgba(255,255,255,.8);box-shadow:0 0 0 3px rgba(255,255,255,.25),0 0 16px}
+
+/* drag ghost */
+#ghost{position:fixed;border-radius:50%;z-index:9999;pointer-events:none;
+  opacity:.85;display:none;border:3px solid rgba(255,255,255,.5)}
+
+/* ── board labels ── */
+.board-outer{display:flex;flex-direction:column;align-items:flex-start}
+.board-row{display:flex;align-items:flex-start}
+#row-nums{display:flex;flex-direction:column;margin-right:4px}
+#row-nums span{display:flex;align-items:center;justify-content:flex-end;
+  font-size:.62rem;color:var(--muted);font-variant-numeric:tabular-nums}
+#col-letters{display:flex;margin-top:4px}
+#col-letters span{text-align:center;font-size:.62rem;color:var(--muted)}
+
+/* ── turn banner ── */
+#turn-banner{
+  display:flex;align-items:center;gap:10px;padding:10px 14px;
+  background:var(--panel);border:1px solid var(--border);
+  border-radius:10px;margin-bottom:10px;width:100%
+}
+.tbdot{width:12px;height:12px;border-radius:50%;flex-shrink:0}
+#turn-label{font-size:.95rem;font-weight:600}
+#turn-sub{font-size:.78rem;color:var(--muted);margin-left:auto}
+
+/* ── panel ── */
+.panel{width:272px;display:flex;flex-direction:column;gap:10px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:13px 15px}
+.card h3{font-size:.65rem;text-transform:uppercase;letter-spacing:.11em;color:var(--muted);margin-bottom:9px}
+.row{display:flex;gap:8px;align-items:center;margin-bottom:7px;flex-wrap:wrap}
+.row label{font-size:.82rem;color:var(--muted);white-space:nowrap}
+select,input[type=range]{background:var(--bg);border:1px solid var(--border);
+  color:var(--text);border-radius:6px;padding:4px 8px;font-size:.82rem}
+button{background:#141428;border:1px solid var(--border);color:var(--text);
+  border-radius:7px;padding:7px 13px;cursor:pointer;font-size:.85rem;
+  transition:background .12s,transform .08s;width:100%}
+button:hover:not(:disabled){background:#1c1c38}
+button:active:not(:disabled){transform:scale(.97)}
+button.primary{background:#1e3a5f;border-color:#2d6abe}
+button.primary:hover:not(:disabled){background:#255278}
+button.active{background:#1e3a5f;border-color:#2d6abe}
+button.play-best{background:#0e2a1e;border-color:#166534;color:#4ade80;font-weight:600}
+button.play-best:hover:not(:disabled){background:#14432f}
+button:disabled{opacity:.32;cursor:default}
+.btn-row{display:flex;gap:7px}
+.btn-row button{flex:1}
+/* wall count pips */
+.pips-wrap{display:flex;justify-content:space-between;margin-top:5px}
+.pg{display:flex;flex-direction:column;gap:3px}
+.pg span{font-size:.7rem;color:var(--muted)}
+.pips{display:flex;gap:3px;flex-wrap:wrap;max-width:80px}
+.pip{width:9px;height:9px;border-radius:2px}
+.pip.p0c{background:var(--p0)}.pip.p1c{background:var(--p1)}.pip.used{opacity:.12}
+/* suggestion box */
+.sug-box{
+  background:rgba(234,179,8,.05);border:1px solid rgba(234,179,8,.2);
+  border-radius:8px;padding:10px 12px;margin-bottom:8px
+}
+.sug-label{font-size:.65rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:3px}
+#sug-text{font-size:.88rem;color:var(--yellow);font-weight:600;min-height:22px}
+/* move log */
+.log{max-height:200px;overflow-y:auto;font-size:.74rem;
+  display:flex;flex-direction:column;gap:1px}
+.le{padding:3px 0;border-bottom:1px solid rgba(255,255,255,.04);display:flex;gap:6px}
+.le.r{color:var(--p0)}.le.b{color:var(--p1)}
+.le.sys{color:var(--green)}.le.err{color:var(--red)}
+/* winner overlay */
+#won{display:none;position:fixed;inset:0;background:rgba(0,0,0,.88);
+  z-index:100;align-items:center;justify-content:center}
+#won.show{display:flex}
+.won-card{background:var(--panel);border:1px solid var(--border);
+  border-radius:14px;padding:40px 56px;text-align:center}
+.won-card h2{font-size:2rem;margin-bottom:8px}
+.won-card p{color:var(--muted);margin-bottom:22px}
+.won-card button{width:auto;padding:9px 28px}
+</style>
+</head>
+<body>
+<h1>Wallz</h1>
+<p class="sub">Analysis Board — Quoridor engine · negamax α-β &nbsp;<span id="flip-badge"></span></p>
+
+<div class="layout">
+  <!-- board + labels -->
+  <div style="display:flex;flex-direction:column;gap:0">
+    <div id="turn-banner">
+      <div class="tbdot" id="tbdot"></div>
+      <span id="turn-label">—</span>
+      <span id="turn-sub">Start a game</span>
+    </div>
+    <div class="board-outer">
+      <div class="board-row">
+        <div id="row-nums"></div>
+        <div>
+          <div id="board"><canvas id="wall-canvas"></canvas></div>
+          <div id="col-letters"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- panel -->
+  <div class="panel">
+
+    <div class="card">
+      <h3>Analysis Board</h3>
+      <div class="row">
+        <label>Engine depth</label>
+        <input type="range" id="sel-depth" min="1" max="12" value="10"
+          oninput="document.getElementById('dval').textContent=this.value"
+          style="width:68px">
+        <span id="dval">10</span>
+        <span style="color:var(--muted);font-size:.7rem">1=fast·12=strongest</span>
+      </div>
+      <div class="btn-row">
+        <button class="primary" onclick="newGame()">New Game</button>
+        <button onclick="toggleFlip()">↕ Flip</button>
+        <button id="btn-undo" onclick="undoMove()" disabled>↩ Undo</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Walls Remaining</h3>
+      <div class="pips-wrap">
+        <div class="pg"><span style="color:var(--p1)">Blue ●</span><div class="pips" id="pips1"></div></div>
+        <div class="pg" style="align-items:flex-end"><span style="color:var(--p0)">Red ●</span><div class="pips" id="pips0"></div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Action</h3>
+      <div class="btn-row" style="margin-bottom:8px">
+        <button id="btn-auto" class="active" onclick="setMode('auto')">Auto</button>
+        <button id="btn-pawn" onclick="setMode('pawn')">Pawn Only</button>
+        <button id="btn-wall" onclick="setMode('wall')">Wall Only</button>
+      </div>
+      <div id="orient-row" style="display:none">
+        <div class="btn-row">
+          <button id="btn-h" class="active" onclick="setOrient('H')">— H-wall</button>
+          <button id="btn-v" onclick="setOrient('V')">| V-wall</button>
+        </div>
+      </div>
+      <div id="mode-hint" style="font-size:.71rem;color:var(--muted);min-height:16px;margin-top:4px"></div>
+    </div>
+
+    <div class="card">
+      <h3>Engine Suggestion</h3>
+      <div class="sug-box">
+        <div class="sug-label">Best move for <span id="sug-for">—</span></div>
+        <div id="sug-text">—</div>
+      </div>
+      <div class="btn-row">
+        <button class="play-best" id="btn-play-best" onclick="playBestMove()" disabled>▶ Play Best</button>
+        <button onclick="askEngine()" id="btn-ask">Ask Engine ↑</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Move Log</h3>
+      <div class="log" id="log"></div>
+    </div>
+
+  </div>
+</div>
+<div id="ghost"></div>
+<div id="won">
+  <div class="won-card">
+    <h2 id="won-title"></h2>
+    <p id="won-sub"></p>
+    <button onclick="closeWon();newGame()">New Game</button>
+  </div>
+</div>
+
+<script>
+// ── constants ─────────────────────────────────────────────────────────────
+const N=9, CS=54, G=8, P=12;
+const BP = N*CS + (N-1)*G + 2*P;  // board pixel size
+
+const COLS='abcdefghi';
+const PNAME=['Red','Blue'];
+const PVAR=['var(--p0)','var(--p1)'];
+
+// ── state ─────────────────────────────────────────────────────────────────
+let gameId    = null;
+let gameState = null;
+let depth     = 10;
+let mode      = 'auto';
+let wallOrient= 'H';
+let flipped   = false;
+let busy      = false;
+let legalMoves= [];
+let sugMove   = null;
+let lastMoves = [null, null];
+let moveCount = 0;
+
+// drag
+let dragActive = false;
+let dragPid    = null;
+
+// ── DOM ───────────────────────────────────────────────────────────────────
+const boardEl  = document.getElementById('board');
+const canvasEl = document.getElementById('wall-canvas');
+const ghostEl  = document.getElementById('ghost');
+
+// ── coord helpers ─────────────────────────────────────────────────────────
+function vis(r,c){ return flipped?[N-1-r,N-1-c]:[r,c]; }
+function cpx(r,c){ const[vr,vc]=vis(r,c); return{x:P+vc*(CS+G), y:P+vr*(CS+G)}; }
+function getCell(r,c){ return boardEl.querySelector(`.cell[data-r="${r}"][data-c="${c}"]`); }
+
+// ── buildBoard + labels ───────────────────────────────────────────────────
+function buildBoard() {
+  boardEl.querySelectorAll('.cell').forEach(el=>el.remove());
+  boardEl.style.width=boardEl.style.height=BP+'px';
+  canvasEl.width=canvasEl.height=BP;
+  canvasEl.style.width=canvasEl.style.height=BP+'px';
+
+  for(let r=0;r<N;r++) for(let c=0;c<N;c++) {
+    const{x,y}=cpx(r,c);
+    const el=document.createElement('div');
+    el.className='cell'; el.dataset.r=r; el.dataset.c=c;
+    el.style.cssText=`left:${x}px;top:${y}px;width:${CS}px;height:${CS}px`;
+    if(r===0) el.classList.add('goal-0');   // Red's home row (engine row 0)
+    if(r===8) el.classList.add('goal-1');   // Blue's home row (engine row 8)
+
+    el.addEventListener('click', e=>{
+      if(!gameState||gameState.winner!=null||busy||dragActive) return;
+      if(mode==='pawn'){
+        if(legalMoves.some(([lr,lc])=>lr===r&&lc===c))
+          sendMove({type:'move',pos:[r,c]});
+      } else if(mode==='wall'){
+        const[wr,wc]=wallSlot(r,c);
+        drawWalls(gameState);
+        sendMove({type:'wall',orient:wallOrient,r:wr,c:wc});
+      } else {
+        // auto mode: edge detection decides wall vs pawn
+        const rect=el.getBoundingClientRect();
+        const relX=e.clientX-rect.left, relY=e.clientY-rect.top;
+        const intent=cellWallIntent(r,c,relX,relY);
+        if(intent){
+          drawWalls(gameState);
+          sendMove({type:'wall',orient:intent.orient,r:intent.r,c:intent.c});
+        } else {
+          if(legalMoves.some(([lr,lc])=>lr===r&&lc===c))
+            sendMove({type:'move',pos:[r,c]});
+        }
+      }
+    });
+
+    el.addEventListener('pointerdown',()=>{
+      if(!gameState||dragActive||mode!=='wall') return;
+      const[wr,wc]=wallSlot(r,c);
+      drawWalls(gameState,wallOrient,wr,wc);
+    });
+
+    boardEl.appendChild(el);
+  }
+
+  buildLabels();
+}
+
+function buildLabels(){
+  // Row numbers (left of board): 1 at top = engine row 0
+  const rn=document.getElementById('row-nums');
+  rn.innerHTML='';
+  rn.style.paddingTop=P+'px';
+  for(let r=0;r<N;r++){
+    const s=document.createElement('span');
+    const displayRow = flipped ? (N-r) : (r+1);
+    s.textContent=String(displayRow);
+    s.style.cssText=`height:${r<N-1?CS+G:CS}px;width:16px;padding-right:4px`;
+    rn.appendChild(s);
+  }
+
+  // Column letters (below board): a–i
+  const cl=document.getElementById('col-letters');
+  cl.innerHTML='';
+  cl.style.paddingLeft=P+'px';
+  cl.style.marginTop='4px';
+  for(let c=0;c<N;c++){
+    const s=document.createElement('span');
+    const displayCol = flipped ? COLS[N-1-c] : COLS[c];
+    s.textContent=displayCol;
+    s.style.cssText=`width:${c<N-1?CS+G:CS}px`;
+    cl.appendChild(s);
+  }
+}
+
+// ── Board pointer events (drag) ───────────────────────────────────────────
+boardEl.addEventListener('pointerdown',e=>{
+  if(!gameState||gameState.winner!=null||busy||dragActive) return;
+  if(mode!=='pawn'&&mode!=='auto') return;
+  const el=e.target.closest('.cell'); if(!el) return;
+  const r=+el.dataset.r,c=+el.dataset.c;
+  const[pr,pc]=gameState.pawns[gameState.turn];
+  if(r!==pr||c!==pc||legalMoves.length===0) return;
+  // In auto mode, don't start drag if cursor is in wall-edge zone
+  if(mode==='auto'){
+    const rect=el.getBoundingClientRect();
+    const relX=e.clientX-rect.left, relY=e.clientY-rect.top;
+    if(cellWallIntent(r,c,relX,relY)) return;
+  }
+  e.preventDefault();
+  dragActive=true; dragPid=e.pointerId;
+  boardEl.setPointerCapture(e.pointerId);
+  startGhost(e.clientX,e.clientY);
+});
+
+boardEl.addEventListener('pointermove',e=>{
+  if(!dragActive&&gameState&&gameState.winner==null){
+    const el=e.target.closest('.cell');
+    if(el){
+      const engR=+el.dataset.r, engC=+el.dataset.c;
+      if(mode==='wall'){
+        const[wr,wc]=wallSlot(engR,engC);
+        drawWalls(gameState,wallOrient,wr,wc);
+      } else if(mode==='auto'){
+        const rect=el.getBoundingClientRect();
+        const relX=e.clientX-rect.left, relY=e.clientY-rect.top;
+        const intent=cellWallIntent(engR,engC,relX,relY);
+        if(intent) drawWalls(gameState,intent.orient,intent.r,intent.c);
+        else drawWalls(gameState);
+      }
+    } else if(mode==='auto'||mode==='wall'){
+      drawWalls(gameState);
+    }
+    return;
+  }
+  if(!dragActive||e.pointerId!==dragPid) return;
+  e.preventDefault();
+  moveGhost(e.clientX,e.clientY);
+  boardEl.querySelectorAll('.cell.dh').forEach(el=>el.classList.remove('dh'));
+  const t=legalCellAt(e.clientX,e.clientY); if(t) t.classList.add('dh');
+});
+
+boardEl.addEventListener('pointerup',e=>{
+  if(!dragActive||e.pointerId!==dragPid) return;
+  boardEl.releasePointerCapture(e.pointerId);
+  const t=legalCellAt(e.clientX,e.clientY);
+  stopDrag();
+  if(t) sendMove({type:'move',pos:[+t.dataset.r,+t.dataset.c]});
+});
+
+boardEl.addEventListener('pointercancel',e=>{
+  if(dragActive&&e.pointerId===dragPid){ boardEl.releasePointerCapture(e.pointerId); stopDrag(); }
+});
+
+boardEl.addEventListener('mouseleave',()=>{ if(gameState) drawWalls(gameState); });
+
+// ── drag helpers ──────────────────────────────────────────────────────────
+function startGhost(px,py){
+  const p=gameState.turn, sz=Math.round(CS*.62);
+  ghostEl.style.cssText=`position:fixed;border-radius:50%;z-index:9999;pointer-events:none;
+    display:block;opacity:.85;border:3px solid rgba(255,255,255,.5);
+    width:${sz}px;height:${sz}px;
+    background:${p===0?'var(--p0)':'var(--p1)'};
+    box-shadow:0 0 14px ${p===0?'var(--p0)':'var(--p1)'}`;
+  moveGhost(px,py);
+  const[pr,pc]=gameState.pawns[p];
+  getCell(pr,pc)?.querySelectorAll('.pawn').forEach(p=>p.style.opacity='.2');
+}
+function moveGhost(px,py){
+  const sz=parseInt(ghostEl.style.width);
+  ghostEl.style.left=(px-sz/2)+'px'; ghostEl.style.top=(py-sz/2)+'px';
+}
+function stopDrag(){
+  dragActive=false; dragPid=null; ghostEl.style.display='none';
+  boardEl.querySelectorAll('.cell.dh').forEach(el=>el.classList.remove('dh'));
+  render();
+}
+function legalCellAt(px,py){
+  for(const[lr,lc]of legalMoves){
+    const cell=getCell(lr,lc); if(!cell) continue;
+    const rect=cell.getBoundingClientRect();
+    if(px>=rect.left&&px<rect.right&&py>=rect.top&&py<rect.bottom) return cell;
+  }
+  return null;
+}
+
+// ── render ────────────────────────────────────────────────────────────────
+function render(){
+  if(!gameState) return;
+  const s=gameState;
+
+  boardEl.querySelectorAll('.cell').forEach(el=>
+    el.classList.remove('lm','dh','sug','last-0','last-1'));
+  boardEl.querySelectorAll('.pawn').forEach(p=>p.remove());
+
+  // pawns
+  s.pawns.forEach(([r,c],i)=>{
+    const cell=getCell(r,c); if(!cell) return;
+    const sz=Math.round(CS*.60);
+    const p=document.createElement('div');
+    p.className=`pawn p${i}${s.turn===i?' cur':''}`;
+    p.style.cssText=`width:${sz}px;height:${sz}px;top:${(CS-sz)/2}px;left:${(CS-sz)/2}px`;
+    cell.appendChild(p);
+  });
+
+  // last move highlights
+  lastMoves.forEach((dest,i)=>{ if(dest) getCell(dest[0],dest[1])?.classList.add(`last-${i}`); });
+
+  // legal moves (green dots)
+  if(!s.winner) legalMoves.forEach(([r,c])=>getCell(r,c)?.classList.add('lm'));
+
+  // suggestion (gold pulse, overrides green)
+  if(sugMove?.type==='move'){
+    const sc=getCell(sugMove.pos[0],sugMove.pos[1]);
+    if(sc){ sc.classList.remove('lm'); sc.classList.add('sug'); }
+  }
+
+  drawWalls(s);
+  updateBanner(s);
+  updatePips(s);
+  updateSugBox(s);
+}
+
+// ── canvas walls ──────────────────────────────────────────────────────────
+function drawWalls(s, gOrient, gR, gC){
+  const ctx=canvasEl.getContext('2d');
+  ctx.clearRect(0,0,BP,BP);
+  // Color walls by who placed them: Red=pink, Blue=cyan
+  (s.h_walls_p0||[]).forEach(([r,c])=>wline(ctx,'H',r,c,'#f43f5e',.88));
+  (s.h_walls_p1||[]).forEach(([r,c])=>wline(ctx,'H',r,c,'#22d3ee',.88));
+  (s.v_walls_p0||[]).forEach(([r,c])=>wline(ctx,'V',r,c,'#f43f5e',.88));
+  (s.v_walls_p1||[]).forEach(([r,c])=>wline(ctx,'V',r,c,'#22d3ee',.88));
+  // wall suggestion
+  if(sugMove?.type==='wall') wline(ctx,sugMove.orient,sugMove.r,sugMove.c,'#eab308',.55);
+  // ghost preview
+  if(gOrient!==undefined&&gR!==undefined) wline(ctx,gOrient,gR,gC,'#ffffff',.25);
+}
+
+function wline(ctx,orient,r,c,color,alpha){
+  ctx.save();
+  ctx.globalAlpha=alpha;
+  ctx.fillStyle=color;
+  ctx.shadowColor=color;
+  ctx.shadowBlur=14;
+  const A=cpx(r,c), B=cpx(r,c+1), C_=cpx(r+1,c);
+  // Use Math.min/abs so walls render in the correct gap regardless of flip.
+  // H: gap between rows r and r+1 (visually above/below depends on flip).
+  // V: gap between cols c and c+1.
+  const PAD=3;
+  if(orient==='H'){
+    const x=Math.min(A.x,B.x)+PAD, y=Math.min(A.y,C_.y)+CS;
+    const w=Math.abs(B.x-A.x)+CS-2*PAD;
+    ctx.beginPath(); ctx.roundRect(x,y,w,G,2); ctx.fill();
+  } else {
+    const x=Math.min(A.x,B.x)+CS, y=Math.min(A.y,C_.y)+PAD;
+    const h=Math.abs(C_.y-A.y)+CS-2*PAD;
+    ctx.beginPath(); ctx.roundRect(x,y,G,h,2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+// ── UI updates ────────────────────────────────────────────────────────────
+function updateBanner(s){
+  const p=s.turn;
+  document.getElementById('tbdot').style.background=PVAR[p];
+  document.getElementById('turn-label').textContent=
+    s.winner!=null ? `${PNAME[s.winner]} wins!`
+    : `${PNAME[p]}'s turn`;
+  document.getElementById('turn-sub').textContent=
+    s.winner!=null ? 'Game over'
+    : mode==='auto'  ? 'hover edge to place wall · click center to move'
+    : mode==='pawn'  ? 'tap a green cell or ▶ Play Best'
+    : `place ${wallOrient==='H'?'horizontal':'vertical'} wall`;
+}
+
+function updatePips(s){
+  [0,1].forEach(p=>{
+    const el=document.getElementById('pips'+p); el.innerHTML='';
+    for(let i=0;i<10;i++){
+      const d=document.createElement('div');
+      d.className=`pip p${p}c`+(i>=s.walls_left[p]?' used':'');
+      el.appendChild(d);
+    }
+  });
+}
+
+function updateSugBox(s){
+  const forEl=document.getElementById('sug-for');
+  const textEl=document.getElementById('sug-text');
+  const btn=document.getElementById('btn-play-best');
+  if(!s||s.winner!=null){ forEl.textContent='—'; textEl.textContent='—'; btn.disabled=true; return; }
+  forEl.textContent=PNAME[s.turn];
+  forEl.style.color=PVAR[s.turn];
+  if(sugMove){ textEl.textContent=descMove(sugMove); btn.disabled=false; }
+  else { textEl.textContent='computing…'; btn.disabled=true; }
+}
+
+// ── edge-detection wall intent ────────────────────────────────────────────
+const EDGE_ZONE = 15;  // px from edge of cell that triggers wall preview
+
+function cellWallIntent(engR, engC, relX, relY) {
+  if(!gameState || gameState.walls_left[gameState.turn] === 0) return null;
+  const nearBottom = relY > CS - EDGE_ZONE;
+  const nearRight  = relX > CS - EDGE_ZONE;
+  if(!flipped){
+    if(nearBottom && engR < N-1) return {orient:'H', r:engR,         c:Math.min(engC, N-2)};
+    if(nearRight  && engC < N-1) return {orient:'V', r:Math.min(engR,N-2), c:engC};
+  } else {
+    if(nearBottom && engR > 0)   return {orient:'H', r:engR-1,       c:Math.min(engC, N-2)};
+    if(nearRight  && engC > 0)   return {orient:'V', r:Math.min(engR,N-2), c:engC-1};
+  }
+  return null;
+}
+
+// ── wall slot ─────────────────────────────────────────────────────────────
+function wallSlot(r,c){
+  let wr,wc;
+  if(wallOrient==='H'){wr=flipped?Math.max(r-1,0):Math.min(r,N-2);wc=Math.min(c,N-2);}
+  else{wr=Math.min(r,N-2);wc=flipped?Math.max(c-1,0):Math.min(c,N-2);}
+  return[wr,wc];
+}
+
+// ── mode / flip ───────────────────────────────────────────────────────────
+function setMode(m){
+  mode=m;
+  document.getElementById('btn-auto').classList.toggle('active',m==='auto');
+  document.getElementById('btn-pawn').classList.toggle('active',m==='pawn');
+  document.getElementById('btn-wall').classList.toggle('active',m==='wall');
+  document.getElementById('orient-row').style.display=m==='wall'?'':'none';
+  if(gameState){ updateBanner(gameState); drawWalls(gameState); }
+}
+function setOrient(o){
+  wallOrient=o;
+  document.getElementById('btn-h').classList.toggle('active',o==='H');
+  document.getElementById('btn-v').classList.toggle('active',o==='V');
+}
+function toggleFlip(){ flipped=!flipped; applyFlip(); }
+function applyFlip(){
+  document.getElementById('flip-badge').textContent=flipped?'↕ flipped':'';
+  buildBoard(); render();
+}
+
+// ── API helpers ───────────────────────────────────────────────────────────
+async function api(path,body){
+  const res=await fetch(path,{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const d=await res.json();
+  if(!res.ok||d.error) throw new Error(d.error||`HTTP ${res.status}`);
+  return d;
+}
+
+// ── newGame ───────────────────────────────────────────────────────────────
+async function newGame(){
+  depth=+document.getElementById('sel-depth').value;
+  busy=false; dragActive=false; ghostEl.style.display='none';
+  lastMoves=[null,null]; sugMove=null; moveCount=0;
+  document.getElementById('btn-undo').disabled=true;
+  applyFlip(); clearLog(); closeWon();
+  document.getElementById('sug-text').textContent='computing…';
+  document.getElementById('btn-play-best').disabled=true;
+
+  try{
+    const d=await api('/api/new',{depth});
+    gameId=d.game_id; gameState=d.state; legalMoves=calcLegal();
+    addLog(d.message,'sys');
+    if(d.suggestion) applySuggestion(d.suggestion);
+    render();
+  } catch(e){ addLog('Error: '+e,'err'); }
+}
+
+// ── sendMove ──────────────────────────────────────────────────────────────
+async function sendMove(mv){
+  if(busy||!gameState||gameState.winner!=null) return;
+  busy=true; sugMove=null;
+  document.getElementById('sug-text').textContent='computing…';
+  document.getElementById('btn-play-best').disabled=true;
+  render();
+
+  try{
+    const d=await api('/api/move',{game_id:gameId,...mv});
+    const mover=d.mover;
+    moveCount++;
+    lastMoves[mover]=mv.type==='move'?mv.pos:null;
+
+    // Move log: Blue (1) goes first, so Blue's moves get the number
+    const num=mover===1?`${Math.ceil(moveCount/2)}.`:'   ';
+    addLog(`${num} ${PNAME[mover]}: ${descMove(d.move_applied)}`, mover===0?'r':'b');
+
+    gameState=d.state; legalMoves=calcLegal();
+    if(d.suggestion) applySuggestion(d.suggestion);
+    else sugMove=null;
+
+    document.getElementById('btn-undo').disabled=false;
+    render();
+    if(d.winner!=null) showWinner(d.winner);
+  } catch(e){
+    addLog('Error: '+e,'err'); render();
+  } finally{ busy=false; }
+}
+
+// ── askEngine ─────────────────────────────────────────────────────────────
+async function askEngine(){
+  if(!gameId||!gameState||gameState.winner!=null||busy) return;
+  const btn=document.getElementById('btn-ask');
+  btn.disabled=true;
+  document.getElementById('sug-text').textContent='thinking…';
+  try{
+    const d=await api('/api/suggest',{game_id:gameId,depth});
+    if(d.suggestion){ applySuggestion(d.suggestion); render(); }
+  } catch(e){ addLog('Error: '+e,'err'); }
+  finally{ btn.disabled=false; }
+}
+
+// ── playBestMove ──────────────────────────────────────────────────────────
+function playBestMove(){
+  if(!sugMove||busy||!gameState||gameState.winner!=null) return;
+  sendMove(sugMove);
+}
+
+// ── undoMove ──────────────────────────────────────────────────────────────
+async function undoMove(){
+  if(busy||!gameId||moveCount===0) return;
+  busy=true; sugMove=null;
+  document.getElementById('sug-text').textContent='computing…';
+  document.getElementById('btn-play-best').disabled=true;
+  render();
+  try{
+    const d=await api('/api/undo',{game_id:gameId});
+    // Remove most-recent move entry from log (first .r or .b child)
+    const logEl=document.getElementById('log');
+    const lastMove=logEl.querySelector('.le.r,.le.b');
+    if(lastMove) lastMove.remove();
+    moveCount=Math.max(0,moveCount-1);
+    lastMoves=[null,null];
+    gameState=d.state; legalMoves=calcLegal();
+    if(d.suggestion) applySuggestion(d.suggestion);
+    else sugMove=null;
+    closeWon();
+    render();
+  } catch(e){ addLog('Error: '+e,'err'); render(); }
+  finally{
+    busy=false;
+    document.getElementById('btn-undo').disabled=(moveCount===0);
+  }
+}
+
+// ── suggestion helpers ────────────────────────────────────────────────────
+function applySuggestion(mv){
+  sugMove=mv;
+  document.getElementById('sug-text').textContent=descMove(mv);
+  document.getElementById('btn-play-best').disabled=false;
+  if(gameState) document.getElementById('sug-for').textContent=PNAME[gameState.turn];
+}
+
+// ── legal moves (mirrors engine pawn_moves) ───────────────────────────────
+function calcLegal(){
+  if(!gameState||gameState.winner!=null) return[];
+  const s=gameState;
+  const[pr,pc]=s.pawns[s.turn];
+  const[or_,oc]=s.pawns[1-s.turn];
+  const blk=new Set();
+  (s.h_walls||[]).forEach(([r,c])=>{blk.add(ek(r,c,r+1,c));blk.add(ek(r,c+1,r+1,c+1));});
+  (s.v_walls||[]).forEach(([r,c])=>{blk.add(ek(r,c,r,c+1));blk.add(ek(r+1,c,r+1,c+1));});
+  const open=(ar,ac,br,bc)=>br>=0&&br<N&&bc>=0&&bc<N&&!blk.has(ek(ar,ac,br,bc));
+  const moves=[];
+  for(const[dr,dc]of[[-1,0],[1,0],[0,-1],[0,1]]){
+    const nr=pr+dr,nc=pc+dc;
+    if(!open(pr,pc,nr,nc)) continue;
+    if(nr!==or_||nc!==oc){moves.push([nr,nc]);continue;}
+    const sr=nr+dr,sc=nc+dc;
+    if(open(nr,nc,sr,sc)){moves.push([sr,sc]);continue;}
+    for(const[a,b]of(dr?[[0,-1],[0,1]]:[[-1,0],[1,0]]))
+      if(open(nr,nc,nr+a,nc+b)) moves.push([nr+a,nc+b]);
+  }
+  return moves;
+}
+function ek(r1,c1,r2,c2){const a=r1*100+c1,b=r2*100+c2;return a<b?`${a}-${b}`:`${b}-${a}`;}
+
+// ── utilities ─────────────────────────────────────────────────────────────
+// Convert engine (row,col) to algebraic notation: (0,0)="a1", (8,8)="i9"
+function algCell(r,c){ return COLS[c]+(r+1); }
+
+function descMove(mv){
+  if(!mv) return '?';
+  if(mv.type==='move') return `→ ${algCell(mv.pos[0],mv.pos[1])}`;
+  const wtype=mv.orient==='H'?'H-wall':'V-wall';
+  return `${wtype} ${algCell(mv.r,mv.c)}`;
+}
+
+function addLog(msg,cls=''){
+  const el=document.createElement('div');
+  el.className='le '+(cls||'');
+  el.innerHTML=`<span>${msg}</span>`;
+  document.getElementById('log').prepend(el);
+}
+function clearLog(){ document.getElementById('log').innerHTML=''; }
+function showWinner(w){
+  document.getElementById('won-title').textContent=`${PNAME[w]} Wins!`;
+  document.getElementById('won-title').style.color=PVAR[w];
+  document.getElementById('won-sub').textContent=`${PNAME[w]}'s pawn reached the goal row.`;
+  document.getElementById('won').classList.add('show');
+}
+function closeWon(){ document.getElementById('won').classList.remove('show'); }
+
+// ── init ──────────────────────────────────────────────────────────────────
+buildBoard();
+</script>
+</body>
+</html>
