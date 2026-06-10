@@ -4,3 +4,12 @@ libengine.so
 
 __pycache__/
 .pytest_cache/
+
+# model / training artifacts — regenerate with selfplay.py + train_net.py
+net.pt
+net_weights.bin
+selfplay_data_*.npz
+
+# third-party — from github.com/pavlosdais/Quoridor; clone & build separately
+opponent_pavlos
+quoridor_referee.py
